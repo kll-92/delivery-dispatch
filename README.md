@@ -4,6 +4,8 @@
 
 `Java 21` `Spring Boot 3.5` `MySQL` `Redis` `RocketMQ` `Vue 3`
 
+[下载 Docker 发行包](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0) · [容器验证记录](https://github.com/kll-92/delivery-dispatch/actions/runs/49191854183)
+
 ## 一笔订单如何完成
 
 ```mermaid
@@ -64,7 +66,34 @@ flowchart LR
 
 两轮通过的测试各完成 721 笔模拟履约，订单归属、骑手名额和分配事件计数均通过核对。每秒 800 次查询时仍有 58 次任务未能启动。测试使用模拟位置和独立订单，保留 Outbox 落库，关闭消息投递与 Redis 预抢，延长补偿扫描间隔。结果仅反映该环境下的短时读写表现。
 
-## 本地启动
+## Docker 快速体验
+
+[下载 V2.0.0 发行包](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0) 中的 `delivery-dispatch-linux-amd64.tar.gz` 和 `SHA256SUMS`，将两个文件放在同一空目录。前后端已打包为 Linux amd64 镜像，发行包已在 GitHub Actions 重新加载镜像，验证了前端页面、后端连通性、CSRF 接口、MySQL 索引和 RocketMQ Broker 注册。首次运行仍需联网拉取 MySQL、Redis 和 RocketMQ。需要 Docker Compose v2。ARM 设备需支持 amd64 模拟，未验证原生 ARM 运行。
+
+在下载目录中执行以下命令。校验通过后再解压。请使用独立的本地开发环境，避免复用已有同名容器或数据卷。
+
+```bash
+shasum -a 256 -c SHA256SUMS  # Linux 也可使用 sha256sum -c SHA256SUMS
+mkdir delivery-v2
+tar -xzf delivery-dispatch-linux-amd64.tar.gz -C delivery-v2
+cd delivery-v2
+docker load -i images.tar
+# 仅 ARM 主机使用此发行包时，先启用 amd64 模拟并执行以下命令
+# export DOCKER_DEFAULT_PLATFORM=linux/amd64
+# 首次运行生成独立密码，后续启动保留同一份 .env
+umask 077
+if [ ! -e .env ]; then
+  for key in MYSQL_ROOT_PASSWORD DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD; do
+    echo "$key=$(openssl rand -hex 24)"
+  done > .env
+fi
+docker compose up -d --no-build
+docker compose ps
+```
+
+等后端启动后，访问 [登录页](http://localhost:3000/login)。空库的管理员用户名为 `admin`，初始密码在本地 `.env` 的 `BOOTSTRAP_ADMIN_PASSWORD` 中。请勿分享此文件。服务状态可通过 [API 连通性检查](http://localhost:3000/api/v1/ping) 查看。停止服务使用 `docker compose down`，数据卷会保留。
+
+## 从源码运行
 
 ### 本机运行
 
@@ -101,9 +130,9 @@ npm run dev
 打开 [登录页](http://localhost:5173/login)。账号表为空时，应用首次启动创建管理员 `admin`，使用启动后端时设置的 `BOOTSTRAP_ADMIN_PASSWORD` 登录。已有账号不会随环境变量变化而重置。
 
 <details>
-<summary>Docker Compose 部署选项（V2 尚未完成容器实测）</summary>
+<summary>从源码构建 Docker 镜像</summary>
 
-仓库保留了[后端镜像配置](Dockerfile)、[前端镜像配置](frontend-vue/Dockerfile)和 [Compose 配置](docker-compose.yml)。已通过 Compose 配置检查，V2 镜像构建和整套容器启动仍待验证。仅在隔离的本地开发环境中使用，避免将开发端口暴露到公网。
+在源码根目录执行。使用[后端 Dockerfile](Dockerfile)、[前端 Dockerfile](frontend-vue/Dockerfile) 和 [Compose 配置](docker-compose.yml)。以下命令仅适用于首次启动的空库，后续请复用相同密码。
 
 ```bash
 export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 16)"
@@ -131,10 +160,11 @@ curl -fsS http://localhost:8080/api/v1/auth/register/merchant \
   -d "{\"username\":\"demo_shop\",\"password\":\"$SHOP_PASSWORD\",\"shopName\":\"演示门店\",\"phone\":\"00000000001\",\"address\":\"演示取货点\",\"longitude\":120,\"latitude\":30}"
 ```
 
-3. 当前骑手档案接口不会自动绑定登录账号。在设置了 DB_USERNAME 的终端中，仅对新建的本地演示库执行以下初始化，将专用账号绑定到门店附近的模拟骑手。请勿对已有业务账号执行。
+3. 当前骑手档案接口不会自动绑定登录账号。仅对新建的本地演示库执行以下初始化，将专用账号绑定到门店附近的模拟骑手。请勿对已有业务账号执行。
 
 ```bash
-mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch <<'SQL'
+# 本机运行时将下一行换成 mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch <<'SQL'
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" "$MYSQL_DATABASE"' <<'SQL'
 START TRANSACTION;
 INSERT INTO rider (account_id, rider_no, name, phone, status, longitude, latitude, last_location_at)
 SELECT id, 'DEMO-R01', '演示骑手', '00000000002', 1, 120, 30, UTC_TIMESTAMP(6)
@@ -151,7 +181,7 @@ SQL
 
 ### 版本与运行选项
 
-- 新库需按顺序执行 [SQL 脚本](src/main/resources/sql)。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
+- 使用 Compose 启动空库时会自动按顺序执行 [SQL 脚本](src/main/resources/sql)。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
 - V2 使用 `grab_order`，与原有 `delivery_order` 分表，共用账号与骑手容量。认证沿用 Spring Security Session 和 CSRF，业务接口位于 `/api/v2`。
 - 默认由 MySQL 完成抢单裁决。热点订单可开启 `dispatch.grab.admission` 启用 Redis Lua 预抢。通过 `dispatch.grab.mq-timers` 开启定时消息，通过 `dispatch.grab.hall-index-hint=false` 关闭大厅索引提示。
 - 多实例部署可启用 `grab-cluster` 配置，使用 Spring Session Redis 共享会话，并通过 Redis Pub/Sub 转发刷新提示。
