@@ -1,10 +1,8 @@
 # 同城即时配送调度与履约平台
 
-面向用户、商家、骑手和平台运营的即时配送系统。商家确认订单后，附近骑手有 **120 秒**可以抢单。平台按运力逐步扩大配送范围，骑手接单后商家才开始备货。
+商家确认订单后，附近骑手有 **120 秒**可以抢单。平台根据可用骑手数量动态扩大搜索范围，骑手接单后商家开始备货。到期仍无人接单，系统自动取消订单。
 
-**Java 21 · Spring Boot 3.5 · MySQL · Redis · RocketMQ · Spring Security · Vue 3**
-
-[抢单事务](src/main/java/com/kll/deliverydispatch/grab/GrabService.java) · [附近骑手匹配](src/main/java/com/kll/deliverydispatch/grab/GrabMatcher.java) · [消息可靠投递](src/main/java/com/kll/deliverydispatch/order/mq/DispatchOutboxPublisher.java) · [本地启动](#本地启动)
+`Java 21` `Spring Boot 3.5` `MySQL` `Redis` `RocketMQ` `Vue 3`
 
 ## 一笔订单如何完成
 
@@ -53,7 +51,7 @@ flowchart LR
 
 ## 本地性能验证
 
-在 Apple M3 Pro 上同机运行 k6、单个应用实例、MySQL 和 Redis。准备 10 万笔历史订单、2,000 笔配送中订单和 5,000 笔待抢单。每轮持续 60 秒，同时按每秒 400 次大厅查询、12 笔模拟履约发起请求。每笔履约依次调用接单、备货完成、取货和送达接口。
+压测采用单机部署，k6、一个后端实例、MySQL 和 Redis 运行在同一台主机上。准备 10 万笔历史订单、2,000 笔配送中订单和 5,000 笔待抢单。每轮持续 60 秒，同时按每秒 400 次大厅查询、12 笔模拟履约发起请求。每笔履约依次调用接单、备货完成、取货和送达接口。
 
 | 大厅查询方案 | 正确返回页数 | 查询 P95 | 漏发任务 |
 | --- | ---: | ---: | ---: |
@@ -68,20 +66,57 @@ flowchart LR
 
 ## 本地启动
 
-准备 Docker Compose v2。在隔离的本地开发环境中运行以下命令。首次启动前设置独立密码，保留这些变量供后续重启使用。请勿将开发环境端口暴露到公网。
+### 本机运行
+
+使用 JDK 21、Maven 3.9、Node.js 22、MySQL 8.4+ 和 Redis 7+。以下命令适用于全新本地开发库。先启动 MySQL 和 Redis，创建空库 `delivery_dispatch`，确保本地数据库账号有建表权限。示例使用 MySQL 默认端口和独立的无密码本地 Redis 实例。
 
 ```bash
 git clone https://github.com/kll-92/delivery-dispatch.git
 cd delivery-dispatch
+export DB_USERNAME=delivery_user
+export DB_URL='jdbc:mysql://127.0.0.1:3306/delivery_dispatch?serverTimezone=UTC'
+export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+# 按提示输入数据库密码和首次登录使用的管理员密码
+echo '数据库密码'
+read -rs DB_PASSWORD
+echo '管理员密码（至少 8 位）'
+read -rs BOOTSTRAP_ADMIN_PASSWORD
+export DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD
+cat src/main/resources/sql/*.sql | mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch
+mvn -DskipTests package
+DISPATCH_MESSAGING_ENABLED=false java -jar target/delivery-dispatch-*.jar
+```
+
+上面的简化模式关闭 RocketMQ 投递，保留 Outbox 落库和数据库定时扫描。需要验证消息链路时，启动 RocketMQ，设置 `ROCKETMQ_NAME_SERVER` 并启用 `DISPATCH_MESSAGING_ENABLED=true`。
+
+另开终端，在项目根目录执行以下命令。
+
+```bash
+curl -fsS http://localhost:8080/api/v1/ping
+cd frontend-vue
+npm ci
+npm run dev
+```
+
+打开 [登录页](http://localhost:5173/login)。账号表为空时，应用首次启动创建管理员 `admin`，使用启动后端时设置的 `BOOTSTRAP_ADMIN_PASSWORD` 登录。已有账号不会随环境变量变化而重置。
+
+<details>
+<summary>Docker Compose 部署选项（V2 尚未完成容器实测）</summary>
+
+仓库保留了[后端镜像配置](Dockerfile)、[前端镜像配置](frontend-vue/Dockerfile)和 [Compose 配置](docker-compose.yml)。已通过 Compose 配置检查，V2 镜像构建和整套容器启动仍待验证。仅在隔离的本地开发环境中使用，避免将开发端口暴露到公网。
+
+```bash
 export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 16)"
 export DB_PASSWORD="$(openssl rand -hex 16)"
 export BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+docker compose config --quiet
 docker compose up -d --build
 docker compose ps
-curl -fsS http://localhost:8080/api/v1/ping
 ```
 
-打开 [登录页](http://localhost:3000/login)。空库首次启动时创建管理员 `admin`，密码为当前终端的 `BOOTSTRAP_ADMIN_PASSWORD`。已有账号不会随环境变量变化而重置。登录后进入 `/grab`。停止服务使用 `docker compose down`，数据卷会保留。
+容器版前端端口为 3000，后端端口为 8080。首次启动空数据卷时自动执行初始化脚本。请保留密码供重启使用，停止服务可执行 `docker compose down`。
+
+</details>
 
 <details>
 <summary>在全新本地库中体验一笔订单</summary>
@@ -96,10 +131,10 @@ curl -fsS http://localhost:8080/api/v1/auth/register/merchant \
   -d "{\"username\":\"demo_shop\",\"password\":\"$SHOP_PASSWORD\",\"shopName\":\"演示门店\",\"phone\":\"00000000001\",\"address\":\"演示取货点\",\"longitude\":120,\"latitude\":30}"
 ```
 
-3. 当前骑手档案接口不会自动绑定登录账号。仅在新建的本地演示库执行以下初始化，将专用账号绑定到门店附近的模拟骑手。请勿对已有业务账号执行。
+3. 当前骑手档案接口不会自动绑定登录账号。在设置了 DB_USERNAME 的终端中，仅对新建的本地演示库执行以下初始化，将专用账号绑定到门店附近的模拟骑手。请勿对已有业务账号执行。
 
 ```bash
-docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" "$MYSQL_DATABASE"' <<'SQL'
+mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch <<'SQL'
 START TRANSACTION;
 INSERT INTO rider (account_id, rider_no, name, phone, status, longitude, latitude, last_location_at)
 SELECT id, 'DEMO-R01', '演示骑手', '00000000002', 1, 120, 30, UTC_TIMESTAMP(6)
@@ -116,7 +151,7 @@ SQL
 
 ### 版本与运行选项
 
-- 新库首次启动会按顺序执行 [SQL 脚本](src/main/resources/sql)。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
+- 新库需按顺序执行 [SQL 脚本](src/main/resources/sql)。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
 - V2 使用 `grab_order`，与原有 `delivery_order` 分表，共用账号与骑手容量。认证沿用 Spring Security Session 和 CSRF，业务接口位于 `/api/v2`。
 - 默认由 MySQL 完成抢单裁决。热点订单可开启 `dispatch.grab.admission` 启用 Redis Lua 预抢。通过 `dispatch.grab.mq-timers` 开启定时消息，通过 `dispatch.grab.hall-index-hint=false` 关闭大厅索引提示。
 - 多实例部署可启用 `grab-cluster` 配置，使用 Spring Session Redis 共享会话，并通过 Redis Pub/Sub 转发刷新提示。
