@@ -5,7 +5,7 @@ WORKDIR /app
 
 # 先拷依赖清单，命中缓存
 COPY package*.json ./
-RUN npm ci || npm install
+RUN npm ci --no-audit --no-fund
 
 COPY . .
 RUN npm run build

@@ -60,8 +60,6 @@ dispatch:
     delay-ms: ${DISPATCH_PENDING_RECOVERY_DELAY_MS:30000}
 
 # 接口限流：令牌桶 + Redis Lua。
-# 阈值按本项目真实量级配置（区域平台），目的是能被触发、能演示；
-# 规模化后的推演见 docs/rate-limit-design.md 第 5 节。
 rate-limit:
   enabled: ${RATE_LIMIT_ENABLED:true}
   skip-paths:

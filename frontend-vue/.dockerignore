@@ -1,5 +1,9 @@
-node_modules/
-dist/
-.vite/
-*.tsbuildinfo
-.DS_Store
+**
+!package.json
+!package-lock.json
+!index.html
+!tsconfig.json
+!vite.config.ts
+!nginx.conf
+!src/
+!src/**

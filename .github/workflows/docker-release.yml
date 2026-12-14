@@ -1,0 +1,51 @@
+name: Docker release
+on: workflow_dispatch
+permissions:
+  contents: write
+concurrency: docker-release
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test both images
+        run: |
+          for key in MYSQL_ROOT_PASSWORD DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD; do
+            echo "$key=$(openssl rand -hex 24)" >> .env
+          done
+          docker compose config --quiet
+          docker compose build
+      - name: Export the runtime bundle
+        run: |
+          mkdir -p bundle/docker/rocketmq bundle/src/main/resources
+          cp docker/rocketmq/broker-compose.conf bundle/docker/rocketmq/
+          cp -R src/main/resources/sql bundle/src/main/resources/
+          cp .env.example bundle/
+          sed '/^    build:$/,+2d' docker-compose.yml > bundle/compose.yaml
+          docker save -o bundle/images.tar delivery-dispatch-api:v2 delivery-dispatch-web:v2
+          docker image rm delivery-dispatch-api:v2 delivery-dispatch-web:v2
+          docker load -i bundle/images.tar
+      - name: Start the exported Compose stack and verify the UI and API
+        working-directory: bundle
+        run: |
+          set -a; source ../.env; set +a
+          docker compose up --no-build -d
+          trap 'docker compose ps -a; docker compose logs --tail=25 app rocketmq-broker' ERR
+          curl --retry 60 --retry-all-errors --retry-delay 3 -fsS http://127.0.0.1:3000/api/v1/ping
+          curl -fsS http://127.0.0.1:3000/grab | grep 'id="app"'
+          curl -fsS http://127.0.0.1:3000/api/v1/auth/csrf | grep -q 'headerName'
+          docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" "$MYSQL_DATABASE" -e "SHOW INDEX FROM grab_order"' | grep idx_grab_state_id
+          docker compose exec -T rocketmq-broker sh mqadmin clusterList -n rocketmq-namesrv:9876 | grep delivery-broker
+          docker compose down
+      - name: Upload a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file=delivery-dispatch-linux-amd64.tar.gz
+          tar -czf "$file" -C bundle compose.yaml images.tar .env.example docker src
+          sha256sum "$file" > SHA256SUMS
+          gh release create "v2.0.0" --draft --target "$GITHUB_SHA" --title "同城即时配送 V2.0.0 · Docker" --notes "Linux amd64" "$file" SHA256SUMS

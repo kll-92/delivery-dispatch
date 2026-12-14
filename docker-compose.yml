@@ -1,13 +1,4 @@
-# 一条命令起全套：MySQL + Redis + RocketMQ + 应用
-#
-#   docker compose up -d
-#
-# 说明：
-# 1. 下面所有「容器内」的地址都用服务名（mysql / redis / rocketmq-namesrv），
-#    不用 localhost —— 容器里的 localhost 指的是容器自己。
-# 2. 数据放在命名卷里，`docker compose down` 不会删；`down -v` 才会清空，慎用。
-# 3. 端口对外暴露是为了本地调试（Navicat / redis-cli / curl），生产环境应去掉。
-
+# 本地开发环境，仅向本机开放服务端口。
 services:
 
   # ---------- MySQL ----------
@@ -16,19 +7,19 @@ services:
     container_name: delivery-mysql
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root123456}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: delivery_dispatch
       MYSQL_USER: delivery_user
-      MYSQL_PASSWORD: ${DB_PASSWORD:-Delivery123!}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
       TZ: Asia/Shanghai
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     volumes:
       - mysql-data:/var/lib/mysql
       # 首次启动自动建表：容器按文件名顺序执行 /docker-entrypoint-initdb.d 下的脚本
       - ./src/main/resources/sql:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root123456}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -41,7 +32,7 @@ services:
     container_name: delivery-redis
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -72,7 +63,7 @@ services:
       rocketmq-init:
         condition: service_completed_successfully
     ports:
-      - "19876:9876"
+      - "127.0.0.1:19876:9876"
     volumes:
       - rocketmq-namesrv-logs:/home/rocketmq/logs
     networks: [delivery]
@@ -88,12 +79,10 @@ services:
       rocketmq-namesrv:
         condition: service_started
     ports:
-      - "20909:20909"
-      - "20911:20911"
-      - "20912:20912"
+      - "127.0.0.1:20909:20909"
+      - "127.0.0.1:20911:20911"
+      - "127.0.0.1:20912:20912"
     volumes:
-      # 容器内运行用这份（brokerIP1=rocketmq-broker）；
-      # 应用跑在宿主机时用 ./docker/rocketmq/broker.conf（brokerIP1=127.0.0.1）
       - ./docker/rocketmq/broker-compose.conf:/home/rocketmq/rocketmq-5.3.2/conf/broker.conf:ro
       - rocketmq-broker-logs:/home/rocketmq/logs
       - rocketmq-broker-store:/home/rocketmq/store
@@ -101,6 +90,7 @@ services:
 
   # ---------- 应用 ----------
   app:
+    image: delivery-dispatch-api:v2
     build:
       context: .
       dockerfile: Dockerfile
@@ -116,20 +106,21 @@ services:
       # 容器内用服务名，不用 localhost
       DB_URL: jdbc:mysql://mysql:3306/delivery_dispatch?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
       DB_USERNAME: delivery_user
-      DB_PASSWORD: ${DB_PASSWORD:-Delivery123!}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
-      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-admin12345}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD}
       RATE_LIMIT_ENABLED: "true"
       TZ: Asia/Shanghai
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
     networks: [delivery]
 
   # ---------- 前端（Nginx 托管 + /api 反代）----------
   web:
+    image: delivery-dispatch-web:v2
     build:
       context: ./frontend-vue
       dockerfile: Dockerfile
@@ -137,7 +128,7 @@ services:
     depends_on:
       - app
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     restart: unless-stopped
     networks: [delivery]
 
