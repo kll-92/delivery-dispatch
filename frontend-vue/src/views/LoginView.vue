@@ -6,8 +6,8 @@ import http, { resetCsrf } from '../api/http'
 import { homeOf, session, type Role } from '../router'
 
 const router = useRouter()
-const username = ref('shop_blacktea')
-const password = ref('Passw0rd!')
+const username = ref('')
+const password = ref('')
 const loading = ref(false)
 
 async function submit() {
@@ -44,20 +44,18 @@ async function submit() {
 
       <el-form label-position="top" @submit.prevent="submit">
         <el-form-item label="用户名">
-          <el-input v-model="username" placeholder="shop_blacktea / rider_zhang / admin" />
+          <el-input v-model="username" placeholder="请输入账号" />
         </el-form-item>
         <el-form-item label="密码">
-          <el-input v-model="password" type="password" show-password @keyup.enter="submit" />
+          <el-input v-model="password" type="password" show-password />
         </el-form-item>
-        <el-button type="primary" :loading="loading" style="width: 100%" @click="submit">
+        <el-button type="primary" :loading="loading" style="width: 100%" native-type="submit">
           登录
         </el-button>
       </el-form>
 
       <div class="hint">
-        商家：shop_blacktea / Passw0rd!<br />
-        骑手：rider_zhang / Passw0rd!<br />
-        平台：admin / admin12345
+        使用用户、商家、骑手或平台账号登录
       </div>
     </el-card>
   </div>

@@ -103,6 +103,17 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/auth/logout", "/api/v1/auth/me").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/v1/merchant/me/**").hasRole("MERCHANT")
                         .requestMatchers(HttpMethod.POST, "/api/v1/merchant/me/**").hasRole("MERCHANT")
+                        // SSE 已通过首次鉴权。退出后仅允许容器收尾已提交的异步响应。
+                        .requestMatchers(request ->
+                                request.getDispatcherType() == jakarta.servlet.DispatcherType.ASYNC
+                                && "/api/v2/events".equals(request.getServletPath())
+                                && "GET".equals(request.getMethod())).permitAll()
+                        .requestMatchers("/api/v2/events", "/api/v2/orders").authenticated()
+                        .requestMatchers("/api/v2/customer/**").hasRole("CUSTOMER")
+                        .requestMatchers("/api/v2/rider/**").hasRole("RIDER")
+                        .requestMatchers("/api/v2/merchant/**").hasRole("MERCHANT")
+                        .requestMatchers("/api/v2/admin/**").hasRole("ADMIN")
+                        .requestMatchers("/api/v2/ops/**").hasAnyRole("ADMIN","DISPATCHER")
                         .requestMatchers("/api/v1/rider/me/**").hasRole("RIDER")
                         .requestMatchers("/api/v1/accounts/**", "/api/v1/operation-logs/**").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PATCH, "/api/v1/orders/*/fee").hasRole("ADMIN")
@@ -112,12 +123,12 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/dashboard/summary")
                             .hasAnyRole("ADMIN", "DISPATCHER")
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders")
-                            .hasAnyRole("ADMIN", "DISPATCHER")
+                            .hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PATCH,
                                 "/api/v1/orders/*/assign/*", "/api/v1/orders/*/dispatch",
                                 "/api/v1/orders/*/start-delivery", "/api/v1/orders/*/complete",
                                 "/api/v1/orders/*/cancel")
-                            .hasAnyRole("ADMIN", "DISPATCHER")
+                            .hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/v1/riders").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/api/v1/riders/*", "/api/v1/riders/*/location")
                             .hasRole("ADMIN")

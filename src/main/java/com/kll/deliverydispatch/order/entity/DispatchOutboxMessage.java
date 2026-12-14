@@ -25,4 +25,6 @@ public class DispatchOutboxMessage {
     private Integer status;
     private LocalDateTime createdAt;
     private LocalDateTime publishedAt;
+    private LocalDateTime deliverAt;
+    private Integer failures;
 }

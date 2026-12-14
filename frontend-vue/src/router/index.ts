@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import http from '../api/http'
 
-export type Role = 'ADMIN' | 'DISPATCHER' | 'MERCHANT' | 'RIDER'
+export type Role = 'CUSTOMER' | 'ADMIN' | 'DISPATCHER' | 'MERCHANT' | 'RIDER'
 
 /** 当前登录用户，路由守卫里填充，页面里可以直接读。 */
 export const session = {
@@ -12,6 +12,7 @@ export const session = {
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/grab', component: () => import('../views/GrabView.vue') },
     { path: '/', redirect: '/login' },
     {
       path: '/login',
@@ -62,17 +63,7 @@ router.beforeEach(async (to) => {
 })
 
 export function homeOf(role: Role | ''): string {
-  switch (role) {
-    case 'MERCHANT':
-      return '/merchant'
-    case 'RIDER':
-      return '/rider'
-    case 'ADMIN':
-    case 'DISPATCHER':
-      return '/admin'
-    default:
-      return '/login'
-  }
+  return role ? '/grab' : '/login'
 }
 
 export default router

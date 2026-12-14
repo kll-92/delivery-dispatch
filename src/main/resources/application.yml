@@ -17,7 +17,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 4
 
 server:
   port: 8080
@@ -74,6 +74,18 @@ rate-limit:
     refill-per-second: 10
     level: P1
   rules:
+    - method: PATCH
+      path: /api/v2/rider/orders/*/accept
+      scope: USER
+      level: P0
+      capacity: 5
+      refill-per-second: 0.15
+    - method: POST
+      path: /api/v2/customer/orders
+      scope: USER
+      level: P0
+      capacity: 10
+      refill-per-second: 0.2
     # 匿名注册：按 IP，最严格（约 3 次/分钟）
     - method: POST
       path: /api/v1/auth/register/merchant
@@ -109,3 +121,22 @@ rate-limit:
       level: P0
       capacity: 5
       refill-per-second: 0.15
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!grab-cluster"
+  autoconfigure:
+    exclude: org.springframework.boot.autoconfigure.session.SessionAutoConfiguration
+---
+spring:
+  config:
+    activate:
+      on-profile: grab-cluster
+  session:
+    redis:
+      namespace: ${GRAB_NAMESPACE:delivery-v2}:session
+    servlet:
+      # SSE 收尾时原 Session 可能已被另一节点删除，避免再次保存旧会话。
+      filter-dispatcher-types: [request, error]

@@ -10,6 +10,8 @@ import com.kll.deliverydispatch.common.exception.ConflictException;
 import com.kll.deliverydispatch.merchant.entity.Merchant;
 import com.kll.deliverydispatch.merchant.mapper.MerchantMapper;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
+import com.kll.deliverydispatch.merchant.service.ShopDirectory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -23,6 +25,7 @@ public class MerchantRegistrationService {
     private final AccountMapper accountMapper;
     private final MerchantMapper merchantMapper;
     private final PasswordEncoder passwordEncoder;
+    private final ApplicationEventPublisher events;
 
     @Transactional
     public RegisterMerchantResponse register(RegisterMerchantRequest request) {
@@ -60,6 +63,7 @@ public class MerchantRegistrationService {
             throw new IllegalStateException("店铺创建失败");
         }
 
+        events.publishEvent(new ShopDirectory.Changed());
         return new RegisterMerchantResponse(account.getId(), account.getUsername(),
                 account.getRole(), merchant.getId(), merchant.getName());
     }

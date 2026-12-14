@@ -14,6 +14,7 @@ import org.springframework.util.StringUtils;
 /** 匹配规则、解析身份、拼 key，然后交给 {@link TokenBucketLimiter}。 */
 @Service
 @RequiredArgsConstructor
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(prefix="rate-limit",name="enabled",havingValue="true",matchIfMissing=true)
 public class RateLimitService {
 
     private static final Logger log = LoggerFactory.getLogger(RateLimitService.class);

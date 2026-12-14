@@ -28,6 +28,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 public class DispatchRocketMqConsumer implements RocketMQListener<String> {
     private final ObjectMapper objectMapper;
     private final DeliveryOrderService deliveryOrderService;
+    private final com.kll.deliverydispatch.grab.GrabEvents grabEvents;
 
     @Override
     public void onMessage(String payload) {
@@ -42,6 +43,12 @@ public class DispatchRocketMqConsumer implements RocketMQListener<String> {
     }
 
     private void handle(DispatchMessage message) {
+        if (message.eventType()!=null && message.eventType().startsWith("V2:")) {
+            grabEvents.handle(message.orderId(),message.eventType());
+            log.info("V2 事件处理完成，outboxId={}, orderId={}, eventType={}",
+                    message.outboxId(), message.orderId(), message.eventType());
+            return;
+        }
         if (!DispatchEventTypes.DISPATCH_REQUEST.equals(message.eventType())) {
             log.warn("忽略未知 RocketMQ 派单事件，outboxId={}, eventType={}",
                     message.outboxId(), message.eventType());

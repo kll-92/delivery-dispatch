@@ -102,7 +102,7 @@ class AuthSecurityMockMvcTest {
     }
 
     @Test
-    void dispatcherCanReadAndOperateOrdersButCannotUseAdminOperations() throws Exception {
+    void dispatcherCanReadButCannotCreateAssignOrReview() throws Exception {
         mvc.perform(get("/api/v1/orders").with(user("dispatcher").roles("DISPATCHER")))
                 .andExpect(status().isOk());
         mvc.perform(post("/api/v1/orders").with(user("dispatcher").roles("DISPATCHER")).with(csrf())
@@ -113,7 +113,11 @@ class AuthSecurityMockMvcTest {
                                  "receiverPhone":"13800000002","receiverAddress":"收货地址",
                                  "receiverLongitude":116.4,"receiverLatitude":39.92,"deliveryFee":5.00}
                                 """))
-                .andExpect(status().isOk());
+                .andExpect(status().isForbidden());
+        mvc.perform(patch("/api/v1/orders/9/assign/8").with(user("dispatcher").roles("DISPATCHER")).with(csrf()))
+                .andExpect(status().isForbidden());
+        mvc.perform(patch("/api/v2/admin/orders/9/approve").with(user("dispatcher").roles("DISPATCHER")).with(csrf()))
+                .andExpect(status().isForbidden());
         mvc.perform(patch("/api/v1/orders/9/fee").with(user("dispatcher").roles("DISPATCHER")).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{\"deliveryFee\":5.00}"))
                 .andExpect(status().isForbidden())

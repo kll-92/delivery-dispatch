@@ -30,7 +30,7 @@ public interface DeliveryOrderMapper extends BaseMapper<DeliveryOrder> {
               AND o.id > #{afterId}
               AND EXISTS (
                   SELECT 1 FROM dispatch_outbox x
-                  WHERE x.order_id = o.id AND x.status = 1
+                  WHERE x.order_id = o.id AND x.status = 1 AND x.event_type = 'DISPATCH_REQUEST'
               )
             ORDER BY o.id ASC
             LIMIT #{limit}

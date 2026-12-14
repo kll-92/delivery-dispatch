@@ -9,6 +9,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import org.springframework.data.geo.Distance;
+import org.springframework.data.geo.Metrics;
+import org.springframework.data.redis.connection.RedisGeoCommands;
+import org.springframework.data.redis.domain.geo.GeoReference;
 import java.util.List;
 import java.util.UUID;
 
@@ -37,6 +41,17 @@ public class RiderGeoIndexService {
     private final RiderLocationPolicy locationPolicy;
     private final RedisLockService redisLockService;
     private final StringRedisTemplate redisTemplate;
+
+    /** Bounded GEO hint for choosing the database search window. No membership decision here. */
+    public List<Double> nearestDistancesKm(double lng, double lat, int radiusKm, int limit) {
+        var results = redisTemplate.opsForGeo().search(
+                GEO_KEY, GeoReference.fromCoordinate(lng, lat),
+                new Distance(radiusKm, Metrics.KILOMETERS),
+                RedisGeoCommands.GeoSearchCommandArgs.newGeoSearchArgs()
+                        .includeDistance().sortAscending().limit(limit));
+        if (results == null) return List.of();
+        return results.getContent().stream().map(result -> result.getDistance().getValue()).toList();
+    }
 
     public SyncResult synchronize(Long riderId) {
         if (riderId == null || riderId <= 0) {

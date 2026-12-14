@@ -13,26 +13,38 @@ import java.util.List;
 @Mapper
 public interface DispatchOutboxMapper extends BaseMapper<DispatchOutboxMessage> {
 
-    @Delete("DELETE FROM dispatch_outbox WHERE order_id = #{orderId} AND status = 0")
+    @Delete("DELETE FROM dispatch_outbox WHERE order_id = #{orderId} AND status IN (0,2) AND event_type NOT LIKE 'V2:%'")
     int deletePendingByOrderId(@Param("orderId") Long orderId);
 
-    /**
-     * 在事务中锁定待投递行；多个发布器并行运行时跳过彼此已锁定的行。
-     */
     @Select("""
-            SELECT id, order_id, event_type, trace_id, status, created_at, published_at
-            FROM dispatch_outbox
-            WHERE status = 0
-            ORDER BY id ASC
-            LIMIT #{limit}
-            FOR UPDATE SKIP LOCKED
+            SELECT id, order_id, event_type, trace_id, status, created_at, published_at,
+                   deliver_at, failures
+            FROM dispatch_outbox WHERE status=0 AND available_at<=UTC_TIMESTAMP(6)
+            ORDER BY available_at,id LIMIT #{limit}
             """)
-    List<DispatchOutboxMessage> selectPendingForUpdate(@Param("limit") int limit);
+    List<DispatchOutboxMessage> candidates(@Param("limit") int limit);
+
+    // A single autocommitted update is the lease. A crashed sender cannot block the row forever.
+    @Update("""
+            UPDATE dispatch_outbox SET claim_token=#{token},
+                   available_at=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND
+            WHERE id=#{id} AND status=0 AND available_at<=UTC_TIMESTAMP(6) AND failures=#{failures}
+            """)
+    int claim(@Param("id") long id, @Param("token") String token, @Param("failures") int failures);
 
     @Update("""
-            UPDATE dispatch_outbox
-            SET status = 1, published_at = CURRENT_TIMESTAMP
-            WHERE id = #{id} AND status = 0
+            UPDATE dispatch_outbox SET status=1, published_at=UTC_TIMESTAMP(6),
+                available_at=UTC_TIMESTAMP(6), claim_token=NULL, last_error=NULL
+            WHERE id=#{id} AND status=0 AND claim_token=#{token}
             """)
-    int markAsPublished(@Param("id") Long id);
+    int published(@Param("id") long id, @Param("token") String token);
+
+    @Update("""
+            UPDATE dispatch_outbox SET status=IF(failures>=7,2,0), failures=failures+1,
+                available_at=TIMESTAMPADD(SECOND,#{seconds},UTC_TIMESTAMP(6)),
+                last_error=#{error},claim_token=NULL
+            WHERE id=#{id} AND status=0 AND claim_token=#{token}
+            """)
+    int failed(@Param("id") long id, @Param("token") String token,
+               @Param("seconds") int seconds, @Param("error") String error);
 }

@@ -8,6 +8,8 @@ import com.kll.deliverydispatch.account.entity.Account;
 import com.kll.deliverydispatch.account.mapper.AccountMapper;
 import com.kll.deliverydispatch.common.audit.OperationLogService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
+import com.kll.deliverydispatch.merchant.service.ShopDirectory;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -23,6 +25,7 @@ public class AccountService {
     private final AccountMapper accountMapper;
     private final PasswordEncoder passwordEncoder;
     private final OperationLogService operationLogService;
+    private final ApplicationEventPublisher events;
 
     public List<AccountResponse> list() {
         return accountMapper.selectList(Wrappers.<Account>lambdaQuery()
@@ -90,6 +93,9 @@ public class AccountService {
         AccountResponse after = toResponse(account);
         operationLogService.record(enabled ? "ACCOUNT_ENABLE" : "ACCOUNT_DISABLE", "ACCOUNT", id,
                 before, after, enabled ? "管理员启用账号" : "管理员停用账号");
+        if (AccountRole.MERCHANT.name().equals(account.getRole())) {
+            events.publishEvent(new ShopDirectory.Changed());
+        }
         return after;
     }
 
@@ -106,11 +112,11 @@ public class AccountService {
         try {
             parsed = AccountRole.valueOf(role.trim().toUpperCase(java.util.Locale.ROOT));
         } catch (IllegalArgumentException exception) {
-            throw new IllegalArgumentException("角色只能是 ADMIN 或 DISPATCHER");
+            throw new IllegalArgumentException("角色只能是 ADMIN、CUSTOMER 或 DISPATCHER");
         }
         // MERCHANT 只能自助注册，RIDER 随骑手创建，避免出现"有账号没店铺/没骑手"的脏数据
-        if (parsed != AccountRole.ADMIN && parsed != AccountRole.DISPATCHER) {
-            throw new IllegalArgumentException("管理员只能创建 ADMIN 或 DISPATCHER；商家请自助注册，骑手账号随骑手创建");
+        if (parsed != AccountRole.CUSTOMER && parsed != AccountRole.ADMIN && parsed != AccountRole.DISPATCHER) {
+            throw new IllegalArgumentException("管理员只能创建 ADMIN、CUSTOMER 或 DISPATCHER；商家请自助注册，骑手账号随骑手创建");
         }
         return parsed;
     }

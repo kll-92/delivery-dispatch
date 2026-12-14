@@ -1,6 +1,7 @@
 package com.kll.deliverydispatch.auth.controller;
 
 import com.kll.deliverydispatch.auth.dto.AuthResponse;
+import com.kll.deliverydispatch.security.AccountPrincipal;
 import com.kll.deliverydispatch.auth.dto.LoginRequest;
 import com.kll.deliverydispatch.common.exception.ApiError;
 import jakarta.servlet.http.HttpServletRequest;
@@ -62,6 +63,13 @@ public class AuthController {
                     .body(new ApiError(401, "用户名或密码错误"));
         }
 
+        // Authentication has succeeded. Never persist the password hash in the session.
+        if (authentication.getPrincipal() instanceof AccountPrincipal principal) {
+            var identity = new AccountPrincipal(principal.accountId(), principal.username(),
+                    null, principal.role(), principal.enabled());
+            authentication = UsernamePasswordAuthenticationToken.authenticated(
+                    identity, null, authentication.getAuthorities());
+        }
         sessionAuthenticationStrategy.onAuthentication(authentication, servletRequest, servletResponse);
         SecurityContext context = SecurityContextHolder.createEmptyContext();
         context.setAuthentication(authentication);

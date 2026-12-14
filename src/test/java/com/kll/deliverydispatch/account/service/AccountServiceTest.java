@@ -28,7 +28,7 @@ class AccountServiceTest {
 
     @BeforeEach
     void setUp() {
-        accountService = new AccountService(accountMapper, passwordEncoder, operationLogService);
+        accountService = new AccountService(accountMapper, passwordEncoder, operationLogService, event -> {});
     }
 
     @Test

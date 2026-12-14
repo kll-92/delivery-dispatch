@@ -27,13 +27,24 @@ class DispatchRocketMqConsumerTest {
     @Mock
     private DeliveryOrderService deliveryOrderService;
 
+    @Mock private com.kll.deliverydispatch.grab.GrabEvents grabEvents;
     private ObjectMapper objectMapper;
     private DispatchRocketMqConsumer consumer;
 
     @BeforeEach
     void setUp() {
         objectMapper = new ObjectMapper().findAndRegisterModules();
-        consumer = new DispatchRocketMqConsumer(objectMapper, deliveryOrderService);
+        consumer = new DispatchRocketMqConsumer(objectMapper, deliveryOrderService, grabEvents);
+    }
+
+    @Test
+    void duplicateAndReorderedGrabEventsNeverAssignThroughLegacyDispatcher() throws Exception {
+        for (String type : java.util.List.of("V2:ASSIGNED:1","V2:confirm:0","V2:confirm:0")) {
+            consumer.onMessage(objectMapper.writeValueAsString(new DispatchMessage(
+                    9L,42L,type,"trace-v2",Instant.now())));
+        }
+        verify(grabEvents,org.mockito.Mockito.times(2)).handle(42L,"V2:confirm:0");
+        verify(deliveryOrderService,never()).dispatchFromMessage(42L);
     }
 
     @Test
