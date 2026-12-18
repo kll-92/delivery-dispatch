@@ -1,169 +1,178 @@
 # 同城即时配送调度与履约平台
 
-商家确认订单后，附近骑手有 **120 秒**可以抢单。平台根据可用骑手数量动态扩大搜索范围，骑手接单后商家开始备货。到期仍无人接单，系统自动取消订单。
+基于 **Spring Boot、MySQL、Redis 和 RocketMQ** 的同城配送系统。用户选择取货门店下单，商家确认后，平台在 **120 秒** 内分轮匹配附近骑手。骑手接单后商家开始备货，送达后系统释放骑手名额。支付和退款均为模拟操作。
 
-`Java 21` `Spring Boot 3.5` `MySQL` `Redis` `RocketMQ` `Vue 3`
+[并发抢单](#并发抢单) · [调度与履约](#调度与履约) · [本地压测](#本地压测) · [快速启动](#快速启动) · [跑通一笔订单](#跑通一笔订单) · [Docker 发行包](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0)
 
-[下载 Docker 发行包](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0) · [容器验证记录](https://github.com/kll-92/delivery-dispatch/actions/runs/49191854183)
+> **同一订单只能分配一次，同一骑手最多同时接 3 单。**
+>
+> 本地对照测试中，每轮 100 名骑手争抢一笔新订单。开启 Redis 预抢后，4 轮累计进入 MySQL 抢单事务的请求从 **400 次降至 4 次**，每轮仍只有一人接单成功。
 
-## 一笔订单如何完成
+## 并发抢单
+
+一名骑手已有两单在途，又同时提交了 A、B 两笔抢单请求。两个请求锁住的是不同订单，仅靠订单行锁，无法阻止它们同时占用最后一个名额。
+
+[GrabService.accept](src/main/java/com/kll/deliverydispatch/grab/GrabService.java) 用 Spring 事务和 MySQL 行锁处理两种竞争。
+
+1. **同一骑手抢多单。** 先锁骑手行，再锁订单行。如果订单已归属本人，重试时直接返回。新请求在锁等待结束后读取数据库时间，复核截止时间、定位、距离和剩余名额。
+2. **多人抢同一单。** 先占用一个骑手名额，再按下面的条件绑定订单。若更新行数为零，事务回滚并释放名额。成功时，订单、名额和 Outbox 事件一起提交。
+
+```sql
+UPDATE grab_order SET rider_id = ?, state = 'ASSIGNED', next_at = NULL
+WHERE id = ? AND state = 'OPEN' AND rider_id IS NULL AND deadline > UTC_TIMESTAMP(6)
+```
+
+即使超时任务尚未执行，排队等锁期间错过截止时间的请求也无法接单。
+
+**热点订单可开启 [Redis Lua 预抢](src/main/java/com/kll/deliverydispatch/grab/GrabAdmission.java)，默认关闭。** 第一个请求取得 [2 秒临时标记](src/main/resources/lua/grab_enter.lua)，数据库提交后才[记录成功骑手](src/main/resources/lua/grab_finish.lua)。只有确认其他骑手已接单才提前返回冲突。如果第一个请求仍在处理中，后续请求会短暂重试。重试耗尽或预抢访问 Redis 失败时，请求回到 MySQL 事务。
+
+## 调度与履约
+
+后端采用 Java 21 和 Spring Boot 3.5，通过 Spring Security 管理会话和角色权限。Vue 3 工作台通过 SSE 接收刷新提示，登录后的写请求携带 CSRF 令牌。
 
 ```mermaid
 flowchart LR
-    A[用户下单并模拟支付] --> B[商家确认]
-    B --> C[开放抢单]
-    C -->|骑手接单| D[商家备货]
-    D --> E[骑手取货]
-    E --> F[送达并释放名额]
-    C -->|无人接单| G[扩圈或重新匹配]
-    G -->|截止前| C
-    C -->|120 秒到期| H[取消并模拟退款]
+    A[商家确认] --> B[开放抢单]
+    B -->|骑手接单| C[商家备货]
+    C --> D[取货并送达]
+    B -->|仍在等待| E[扩大范围或重新匹配]
+    E -->|提醒新增骑手| B
+    B -->|到期无人接单| F[取消并模拟退款]
 ```
 
-用户在骑手接单前可以直接取消，接单后需要提交取消申请，由管理员审核。调度员可以查看订单与匹配轮次。支付与退款仅模拟状态流转。
+### 按附近运力选择匹配半径
 
-## 三个关键设计
+[匹配器](src/main/java/com/kll/deliverydispatch/grab/GrabMatcher.java) 用 Redis GEO 估算首轮查询范围，再由[候选查询](src/main/java/com/kll/deliverydispatch/grab/GrabCandidateReader.java)复核账号、定位时效、容量和实际距离。首轮从 **1、3、5 公里** 中选能覆盖至少 5 名合格骑手的最小半径。5 公里内仍不足 5 人时，按 5 公里开放。
 
-### 1. 多人抢一单，同一骑手抢多单
+例如，1 公里内有 2 人，3 公里内有 8 人，首轮直接选 3 公里。30 秒后仍无人接单，范围扩大到 5 公里，此后每 30 秒重新匹配。骑手即使错过通知，也能从[抢单大厅](frontend-vue/src/views/GrabView.vue)主动接单。
 
-假设骑手已有两笔在途订单，又同时提交两笔不同的抢单请求。只锁订单行时，两次请求操作的是不同记录，都有可能读到剩余一个名额。
+### 可靠投递与消费幂等
 
-[抢单事务](src/main/java/com/kll/deliverydispatch/grab/GrabService.java)先锁骑手行，再锁订单行。等待结束后重新读取数据库时间，校验截止时间、账号、定位和距离。骑手容量条件更新、订单归属和 Outbox 事件在同一事务内提交。
+商家确认时，系统在同一事务中把订单更新为 `OPEN`，并将事件写入 `dispatch_outbox`。提交后，[本地事件](src/main/java/com/kll/deliverydispatch/grab/GrabEvents.java)触发首轮匹配，后台[发布器](src/main/java/com/kll/deliverydispatch/order/mq/DispatchOutboxPublisher.java)另行投递到 RocketMQ。发送失败时退避重试，连续失败 8 次后暂停，支持[管理员重放](src/main/java/com/kll/deliverydispatch/order/mq/OutboxAdminController.java)。
 
-| 并发场景 | 约束 |
+本地事件与 [RocketMQ 消费者](src/main/java/com/kll/deliverydispatch/order/mq/DispatchRocketMqConsumer.java)可能同时触发匹配。系统先在订单锁外筛选候选骑手，[写入匹配结果](src/main/java/com/kll/deliverydispatch/grab/GrabRoundWriter.java)时再加锁核对状态、轮次和截止时间。一旦某个请求推进了轮次，另一个请求就不能再用旧快照写入。[定时扫描](src/main/java/com/kll/deliverydispatch/grab/GrabRecovery.java)补做遗漏的匹配，并取消到期无人接单的订单。
+
+<details>
+<summary>门店缓存、接口限流与下单幂等</summary>
+
+| 场景 | 处理方式 |
 | --- | --- |
-| 多人同时抢一单 | 只允许处于 OPEN、未绑定骑手且未过期的订单更新为 ASSIGNED |
-| 同一骑手同时抢多单 | 在途订单最多 3 笔，订单绑定失败时回滚容量变更 |
-| 同一骑手重试已接订单 | 已归属本人时直接返回，避免重复占用名额 |
-| 抢单请求在锁等待期间过期 | 即使超时消息尚未送达，也拒绝抢单 |
+| 用户频繁查看门店 | [门店列表](src/main/java/com/kll/deliverydispatch/merchant/service/ShopDirectory.java)先查 Caffeine（2 秒），再查 Redis（25–35 秒）。门店变更提交后切换缓存版本，避免旧查询覆盖新数据。下单时再查库确认门店可用。 |
+| 同一骑手连续抢不同订单 | [令牌桶](src/main/java/com/kll/deliverydispatch/common/ratelimit/RateLimitService.java)按账号、HTTP 方法和路径模板限频，订单 ID 改变时仍共用一个桶。[Lua 脚本](src/main/resources/lua/token_bucket.lua)原子更新令牌。 |
+| 客户端没收到下单响应 | 重试时沿用请求号。数据库通过 [`UNIQUE(customer_id, request_key)`](src/main/resources/sql/08-grab.sql) 防止重复建单，服务返回已有订单 ID。 |
 
-### 2. 附近运力不足时如何扩圈
+</details>
 
-[匹配器](src/main/java/com/kll/deliverydispatch/grab/GrabMatcher.java)先用 Redis GEO 估算首轮搜索范围，再由[候选查询](src/main/java/com/kll/deliverydispatch/grab/GrabCandidateReader.java)复核账号、位置有效期、容量与实际距离。GEO 不可用时回退到数据库查询。
+## 本地压测
 
-- **首轮**从 1 公里开始，合格骑手不足 5 人时立即尝试 3 公里、5 公里。
-- **无人接单**时每 30 秒扩大一档，到达 5 公里后继续匹配新上线或刚释放名额的骑手。
-- **通知丢失**时，范围内的合格骑手仍可主动抢单。SSE 只发送刷新提示，[骑手大厅](frontend-vue/src/views/GrabView.vue)在重连后重新查询可抢订单。
+两组实验均使用单个后端实例、MySQL 和 Redis，保留 Outbox 落库，关闭 RocketMQ 投递。以下为历史本地实测，未计入消息送达耗时。
 
-### 3. 订单已提交，消息发送失败怎么办
+### 热点订单
 
-业务事务先把待发事件写入 MySQL 的 `dispatch_outbox` 表。[发布器](src/main/java/com/kll/deliverydispatch/order/mq/DispatchOutboxPublisher.java)领取任务后向 RocketMQ 投递，发送失败时退避重试，超过重试上限后由[管理员重放](src/main/java/com/kll/deliverydispatch/order/mq/OutboxAdminController.java)。
+Python 通过线程屏障让 100 名不同骑手同时请求同一笔新订单。每组预热 1 轮，正式 4 轮，按 [预抢入口计数器](src/main/java/com/kll/deliverydispatch/grab/GrabAdmission.java) 统计实际调用抢单事务的次数。
 
-发送成功后如果进程在回写状态前退出，同一事件可能再次投递。[匹配轮次写入](src/main/java/com/kll/deliverydispatch/grab/GrabRoundWriter.java)在行锁内复核订单状态和轮次，避免旧消息重复推进。默认由[定时扫描](src/main/java/com/kll/deliverydispatch/grab/GrabRecovery.java)处理到期任务，开启 RocketMQ 定时消息后仍保留扫描补偿。
+| 预抢 | 正式请求 | 进入抢单事务 | 成功分配 | 额外分配事件 |
+| --- | ---: | ---: | ---: | ---: |
+| 关闭 | 400 | 400 | 4 | 0 |
+| 开启 | 400 | 4 | 4 | 0 |
 
-## 本地性能验证
+初测与复测均观察到事务调用减少 **99%**。复测逐轮核对了订单归属、骑手名额和分配事件，每轮只占用 1 个名额。这项优化减少了进入数据库争抢行锁的请求，吞吐量与成功请求的延迟需要单独测量。
 
-压测采用单机部署，k6、一个后端实例、MySQL 和 Redis 运行在同一台主机上。准备 10 万笔历史订单、2,000 笔配送中订单和 5,000 笔待抢单。每轮持续 60 秒，同时按每秒 400 次大厅查询、12 笔模拟履约发起请求。每笔履约依次调用接单、备货完成、取货和送达接口。
+### 抢单大厅翻页
 
-| 大厅查询方案 | 正确返回页数 | 查询 P95 | 漏发任务 |
+[大厅接口](src/main/java/com/kll/deliverydispatch/grab/GrabController.java)按 `id > ?` 游标翻页，过滤过期及超出距离的订单，按 ID 升序返回最多 50 条。只加 [`(state, id)` 联合索引](src/main/resources/sql/11-grab-hall.sql) 后，MySQL 仍可能选择旧索引。在密集区域选取同一游标对比，原查询读取 4,000 条候选后排序，启用索引提示后沿索引读取 50 条就能返回。附近无单时，仍可能扫描整个候选区间。
+
+k6 每轮运行 60 秒，目标为每秒 400 次大厅查询和 12 笔模拟履约（接单、备货完成、取货、送达）。数据集含 10 万笔历史订单、2,000 笔配送中订单和 5,000 笔待抢订单。
+
+| 大厅查询 | 初测 P95 | 复测 P95 | 复测未启动的迭代 |
 | --- | ---: | ---: | ---: |
-| 原始查询 | 23,966 | 36.40 ms | 34 |
-| 仅增加联合索引 | 23,882 | 35.50 ms | 118 |
-| 联合索引与查询提示 | 24,000 | 2.57 ms | 0 |
-| 高负载后回到原速率 | 24,000 | 2.22 ms | 0 |
+| 原查询 | 36.4 ms | 33.5 ms | 47 |
+| 仅增加联合索引 | 35.5 ms | 41.8 ms | 68 |
+| 联合索引 + 索引提示 | 2.6 ms | 27.1 ms | 13 |
 
-只建索引时，实测样例仍选用了旧索引。[大厅查询](src/main/java/com/kll/deliverydispatch/grab/GrabController.java)加入可关闭的索引提示后，MySQL 按 [状态和订单 ID](src/main/resources/sql/11-grab-hall.sql) 顺序读取。在订单密集区，样例从 4,000 条候选进入排序变为读满 50 条即停止。附近无单时仍可能扫描全部候选。
+两次测试都消除了该样例的额外排序，但端到端耗时波动较大。复测中优化组仍有 13 次迭代未按计划启动，查询 P99 由基线的 73.4 ms 升至 114.7 ms。持续负载下的尾延迟仍需优化。
 
-两轮通过的测试各完成 721 笔模拟履约，订单归属、骑手名额和分配事件计数均通过核对。每秒 800 次查询时仍有 58 次任务未能启动。测试使用模拟位置和独立订单，保留 Outbox 落库，关闭消息投递与 Redis 预抢，延长补偿扫描间隔。结果仅反映该环境下的短时读写表现。
+## 快速启动
 
-## Docker 快速体验
-
-[下载 V2.0.0 发行包](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0) 中的 `delivery-dispatch-linux-amd64.tar.gz` 和 `SHA256SUMS`，将两个文件放在同一空目录。前后端已打包为 Linux amd64 镜像，发行包已在 GitHub Actions 重新加载镜像，验证了前端页面、后端连通性、CSRF 接口、MySQL 索引和 RocketMQ Broker 注册。首次运行仍需联网拉取 MySQL、Redis 和 RocketMQ。需要 Docker Compose v2。ARM 设备需支持 amd64 模拟，未验证原生 ARM 运行。
-
-在下载目录中执行以下命令。校验通过后再解压。请使用独立的本地开发环境，避免复用已有同名容器或数据卷。
+使用 Docker Compose v2 和 OpenSSL，在全新的本地开发环境执行。已有同名容器或数据卷时，请先隔离环境。首次构建需要联网拉取依赖，Compose 会启动前后端、MySQL 8.4、Redis 7.4 和 RocketMQ 5.3.2。
 
 ```bash
-shasum -a 256 -c SHA256SUMS  # Linux 也可使用 sha256sum -c SHA256SUMS
-mkdir delivery-v2
-tar -xzf delivery-dispatch-linux-amd64.tar.gz -C delivery-v2
-cd delivery-v2
-docker load -i images.tar
-# 仅 ARM 主机使用此发行包时，先启用 amd64 模拟并执行以下命令
-# export DOCKER_DEFAULT_PLATFORM=linux/amd64
-# 首次运行生成独立密码，后续启动保留同一份 .env
+git clone https://github.com/kll-92/delivery-dispatch.git
+cd delivery-dispatch
+
+# 首次启动生成独立密码，重启时保留 .env
 umask 077
 if [ ! -e .env ]; then
   for key in MYSQL_ROOT_PASSWORD DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD; do
     echo "$key=$(openssl rand -hex 24)"
   done > .env
 fi
-docker compose up -d --no-build
-docker compose ps
-```
 
-等后端启动后，访问 [登录页](http://localhost:3000/login)。空库的管理员用户名为 `admin`，初始密码在本地 `.env` 的 `BOOTSTRAP_ADMIN_PASSWORD` 中。请勿分享此文件。服务状态可通过 [API 连通性检查](http://localhost:3000/api/v1/ping) 查看。停止服务使用 `docker compose down`，数据卷会保留。
-
-## 从源码运行
-
-### 本机运行
-
-使用 JDK 21、Maven 3.9、Node.js 22、MySQL 8.4+ 和 Redis 7+。以下命令适用于全新本地开发库。先启动 MySQL 和 Redis，创建空库 `delivery_dispatch`，确保本地数据库账号有建表权限。示例使用 MySQL 默认端口和独立的无密码本地 Redis 实例。
-
-```bash
-git clone https://github.com/kll-92/delivery-dispatch.git
-cd delivery-dispatch
-export DB_USERNAME=delivery_user
-export DB_URL='jdbc:mysql://127.0.0.1:3306/delivery_dispatch?serverTimezone=UTC'
-export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
-# 按提示输入数据库密码和首次登录使用的管理员密码
-echo '数据库密码'
-read -rs DB_PASSWORD
-echo '管理员密码（至少 8 位）'
-read -rs BOOTSTRAP_ADMIN_PASSWORD
-export DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD
-cat src/main/resources/sql/*.sql | mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch
-mvn -DskipTests package
-DISPATCH_MESSAGING_ENABLED=false java -jar target/delivery-dispatch-*.jar
-```
-
-上面的简化模式关闭 RocketMQ 投递，保留 Outbox 落库和数据库定时扫描。需要验证消息链路时，启动 RocketMQ，设置 `ROCKETMQ_NAME_SERVER` 并启用 `DISPATCH_MESSAGING_ENABLED=true`。
-
-另开终端，在项目根目录执行以下命令。
-
-```bash
-curl -fsS http://localhost:8080/api/v1/ping
-cd frontend-vue
-npm ci
-npm run dev
-```
-
-打开 [登录页](http://localhost:5173/login)。账号表为空时，应用首次启动创建管理员 `admin`，使用启动后端时设置的 `BOOTSTRAP_ADMIN_PASSWORD` 登录。已有账号不会随环境变量变化而重置。
-
-<details>
-<summary>从源码构建 Docker 镜像</summary>
-
-在源码根目录执行。使用[后端 Dockerfile](Dockerfile)、[前端 Dockerfile](frontend-vue/Dockerfile) 和 [Compose 配置](docker-compose.yml)。以下命令仅适用于首次启动的空库，后续请复用相同密码。
-
-```bash
-export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 16)"
-export DB_PASSWORD="$(openssl rand -hex 16)"
-export BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
 
-容器版前端端口为 3000，后端端口为 8080。首次启动空数据卷时自动执行初始化脚本。请保留密码供重启使用，停止服务可执行 `docker compose down`。
+打开 [登录页](http://localhost:3000/login) · [接口文档](http://localhost:8080/swagger-ui.html) · [连通性检查](http://localhost:3000/api/v1/ping)
+
+空库首次启动时创建管理员 `admin`，密码见本地 `.env` 的 `BOOTSTRAP_ADMIN_PASSWORD`，请勿共享该文件。已有账号不会随环境变量重置。启动慢时用 `docker compose logs -f app` 查看进度。停止服务用 `docker compose down`，数据卷会保留。
+
+<details>
+<summary>使用预构建的 Linux amd64 发行包</summary>
+
+从 [v2.0.0](https://github.com/kll-92/delivery-dispatch/releases/tag/v2.0.0) 下载 `delivery-dispatch-linux-amd64.tar.gz` 和 `SHA256SUMS` 到同一空目录。发行包包含前后端镜像，首次仍需拉取中间件。ARM 主机运行此包需支持 amd64 模拟。
+
+```bash
+shasum -a 256 -c SHA256SUMS  # Linux 也可使用 sha256sum -c SHA256SUMS
+# 校验通过后继续
+mkdir delivery-v2
+tar -xzf delivery-dispatch-linux-amd64.tar.gz -C delivery-v2
+cd delivery-v2
+docker load -i images.tar
+# ARM 主机启用模拟后执行 export DOCKER_DEFAULT_PLATFORM=linux/amd64
+```
+
+在解压目录执行上方从 `umask 077` 到 `fi` 的密码生成步骤，随后运行 `docker compose up -d --no-build`。[发行构建记录](https://github.com/kll-92/delivery-dispatch/actions/runs/49191854183)验证了前端入口、API 连通性、CSRF 接口、数据库索引和 Broker 注册。
 
 </details>
 
-<details>
-<summary>在全新本地库中体验一笔订单</summary>
+## 跑通一笔订单
 
-1. 管理员在「创建配送用户」中创建两个专用演示账号 `demo_user` 和 `demo_rider`，分别设置密码。先不要登录骑手账号。
-2. 通过商家注册接口创建一家门店。保存本地变量 `SHOP_PASSWORD` 用于登录。
+在空库中先体验无人接单，无需创建骑手或手动修改数据库。
+
+管理员在「创建配送用户」中创建 `demo_user`。执行以下命令注册门店，商家账号为 `demo_shop`，密码使用你在终端输入的值。
 
 ```bash
-export SHOP_PASSWORD="$(openssl rand -hex 16)"
+# 在 Bash 中输入 8 至 72 位字母或数字作为本地演示密码
+printf '演示门店密码 '
+read -rs SHOP_PASSWORD
+echo
 curl -fsS http://localhost:8080/api/v1/auth/register/merchant \
   -H 'Content-Type: application/json' \
-  -d "{\"username\":\"demo_shop\",\"password\":\"$SHOP_PASSWORD\",\"shopName\":\"演示门店\",\"phone\":\"00000000001\",\"address\":\"演示取货点\",\"longitude\":120,\"latitude\":30}"
+  -d @- <<JSON
+{
+  "username": "demo_shop", "password": "$SHOP_PASSWORD",
+  "shopName": "演示门店", "phone": "00000000001",
+  "address": "演示取货点", "longitude": 120, "latitude": 30
+}
+JSON
+unset SHOP_PASSWORD
 ```
 
-3. 当前骑手档案接口不会自动绑定登录账号。仅对新建的本地演示库执行以下初始化，将专用账号绑定到门店附近的模拟骑手。请勿对已有业务账号执行。
+使用独立的浏览器会话分别登录三个账号。
+
+| 角色 | 操作与预期结果 |
+| --- | --- |
+| 用户 | 选择「演示门店」，填写模拟收件信息，提交订单并点击「模拟支付」。 |
+| 商家 | 在「门店履约」中点击「确认并开放抢单」，订单进入「等待骑手」。 |
+| 管理员 | 打开「调度记录」。没有骑手时，首轮直接选 5 公里，约每 30 秒重新匹配。120 秒到期后，等后台扫描完成，订单应显示「已取消」和「已模拟退款」。 |
+
+<details>
+<summary>加入模拟骑手，验证抢单、备货、取货和送达</summary>
+
+管理员通过「创建配送用户」再建一个专用账号 `demo_rider`，暂不登录。当前页面不自动绑定骑手档案。仅在上述全新本地演示库执行一次以下 SQL，将模拟位置设在门店。
 
 ```bash
-# 本机运行时将下一行换成 mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch <<'SQL'
 docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" "$MYSQL_DATABASE"' <<'SQL'
 START TRANSACTION;
 INSERT INTO rider (account_id, rider_no, name, phone, status, longitude, latitude, last_location_at)
@@ -175,25 +184,46 @@ COMMIT;
 SQL
 ```
 
-4. 使用独立浏览器会话登录用户、商家和骑手。用户下单并支付，商家确认，骑手抢单，商家完成备货，骑手取货并送达。超过定位有效期时可在演示库刷新该骑手的 `last_location_at` 为 `UTC_TIMESTAMP(6)`。页面的「更新定位」会改用浏览器实际坐标。
+用户再次下单并模拟支付。商家确认后，骑手在大厅抢单，商家点击「备货完成」，骑手先后点击「确认取货」「确认送达」。送达后检查在途名额是否释放。接单前用户可以直接取消，接单后需申请并由管理员审核。
+
+模拟定位默认有效 300 秒。过期后可在演示库将该骑手的 `last_location_at` 更新为 `UTC_TIMESTAMP(6)`。页面「更新定位」使用浏览器实际坐标，可能离开演示门店的配送范围。
 
 </details>
 
-### 版本与运行选项
-
-- 使用 Compose 启动空库时会自动按顺序执行 [SQL 脚本](src/main/resources/sql)。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
-- V2 使用 `grab_order`，与原有 `delivery_order` 分表，共用账号与骑手容量。认证沿用 Spring Security Session 和 CSRF，业务接口位于 `/api/v2`。
-- 默认由 MySQL 完成抢单裁决。热点订单可开启 `dispatch.grab.admission` 启用 Redis Lua 预抢。通过 `dispatch.grab.mq-timers` 开启定时消息，通过 `dispatch.grab.hall-index-hint=false` 关闭大厅索引提示。
-- 多实例部署可启用 `grab-cluster` 配置，使用 Spring Session Redis 共享会话，并通过 Redis Pub/Sub 转发刷新提示。
-
-### 构建与测试
+## 开发与测试
 
 ```bash
-# JDK 21 和 Maven 3.9
+# 在仓库根目录，使用 JDK 21、Maven 3.9 和 Node.js 22
 mvn test
-
-# Node.js 22
-cd frontend-vue
-npm ci
-npm run build
+(cd frontend-vue && npm ci && npm run build)
 ```
+
+[后端测试](src/test/java/com/kll/deliverydispatch) · [数据表与索引](src/main/resources/sql) · [应用配置](src/main/resources/application.yml) · [容器编排](docker-compose.yml)
+
+<details>
+<summary>本机开发、版本兼容与运行开关</summary>
+
+在仓库根目录连接本地 MySQL 8.4 和 Redis 7.4。以下示例使用 Bash，假设已创建独立空库 `delivery_dispatch` 并授予 `delivery_user` 建表权限。只对空库执行一次初始化脚本。
+
+```bash
+export DB_USERNAME=delivery_user
+export DB_URL='jdbc:mysql://127.0.0.1:3306/delivery_dispatch?serverTimezone=UTC'
+export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+read -rs -p '数据库密码: ' DB_PASSWORD
+echo
+read -rs -p '管理员初始密码: ' BOOTSTRAP_ADMIN_PASSWORD
+echo
+export DB_PASSWORD BOOTSTRAP_ADMIN_PASSWORD
+cat src/main/resources/sql/*.sql | mysql -h 127.0.0.1 -u "$DB_USERNAME" -p delivery_dispatch
+mvn -DskipTests package
+DISPATCH_MESSAGING_ENABLED=false java -jar target/delivery-dispatch-*.jar
+```
+
+另开终端，在 `frontend-vue` 执行 `npm ci && npm run dev`，访问 [开发登录页](http://localhost:5173/login)。此模式关闭 RocketMQ 投递，保留 Outbox 落库和定时扫描。要联调消息链路，设置 `ROCKETMQ_NAME_SERVER` 并将 `DISPATCH_MESSAGING_ENABLED` 改为 `true`。
+
+- V2 接口在 `/api/v2`，订单表为 `grab_order`，与旧版 `delivery_order` 分开，账号与骑手容量共用。已应用 01–07 的旧库需先备份、在副本验证并停止旧发布器，再依次执行 08–11。已有数据卷不会自动执行新增脚本。
+- `dispatch.grab.admission=true` 开启 Redis 预抢。`dispatch.grab.hall-index-hint=false` 关闭大厅索引提示。
+- `dispatch.grab.mq-timers=true` 启用扩圈和超时定时消息，同时保留扫描补偿。
+- `grab-cluster` 配置使用 Spring Session Redis 共享会话，通过 Redis Pub/Sub 跨节点转发刷新提示。
+
+</details>
